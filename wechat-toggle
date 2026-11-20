@@ -1,0 +1,316 @@
+#!/usr/bin/python3
+"""Ctrl+Alt+W：微信在前台时点 ×，在后台时直接置前，收进托盘时点 Show，未运行时不做操作。"""
+
+# 每次按 Ctrl+Alt+W 都重新读取窗口和托盘状态。下图表示操作成功后的迁移。
+#
+# [BACKGROUND] -- activate ----------------------+
+# [MINIMIZED]  -- activate ----------------------+--> [FOCUSED]
+# [NO_WINDOW]  -- Show, activate if needed ------+
+#      ^                                                  | close
+#      +--------------------------------------------------+
+#
+# [STOPPED] -- no-op --> [STOPPED]
+# 关闭后若托盘仍在，下次识别为 NO_WINDOW。若托盘也退出，则识别为 STOPPED。
+
+import argparse
+import fcntl
+import os
+import platform
+import sys
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+
+import gi
+from gi.repository import Gio, GLib
+
+try:
+    from Xlib import X, Xatom, display, error
+    from Xlib.protocol.event import ClientMessage
+except ModuleNotFoundError as exc:
+    if exc.name != "Xlib":
+        raise
+    sys.exit("wechat-toggle 需要 Python Xlib（Ubuntu 软件包 python3-xlib）。")
+
+
+class State(Enum):
+    STOPPED = "未运行或尚未就绪"
+    NO_WINDOW = "已运行，主窗口未显示"
+    MINIMIZED = "已最小化"
+    BACKGROUND = "在后台"
+    FOCUSED = "主窗口在前台"
+
+
+APP_NAMES = {"wechat", "weixin", "微信"}
+WECHAT_EXE = Path("/usr/bin/wechat")
+SHORTCUT = "<Control><Alt>w"
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
+
+
+def install():
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    parent = Gio.Settings.new(MEDIA_KEYS)
+    paths = parent.get_strv("custom-keybindings")
+    schema = MEDIA_KEYS + ".custom-keybinding"
+    command = GLib.shell_quote(str(Path(__file__).resolve()))
+    accelerator = Gtk.accelerator_parse(SHORTCUT)
+    for path in paths:
+        entry = Gio.Settings.new_with_path(schema, path)
+        if Gtk.accelerator_parse(entry.get_string("binding")) == accelerator:
+            old = entry.get_string("command")
+            if old != command and not any(name in old.casefold() for name in APP_NAMES):
+                raise RuntimeError(f"Ctrl+Alt+W 已用于「{entry.get_string('name')}」，请先更换该绑定。")
+            break
+    else:
+        prefix = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom"
+        index = 0
+        while f"{prefix}{index}/" in paths:
+            index += 1
+        path = f"{prefix}{index}/"
+        entry = Gio.Settings.new_with_path(schema, path)
+
+    entry.delay()
+    for key, value in (("name", "显示/隐藏微信"), ("command", command), ("binding", SHORTCUT)):
+        if not entry.set_string(key, value):
+            raise RuntimeError(f"GNOME 快捷键设置不可写（{key}）。")
+    entry.apply()
+    if path not in paths and not parent.set_strv("custom-keybindings", [*paths, path]):
+        raise RuntimeError("无法登记 GNOME 快捷键。")
+    Gio.Settings.sync()
+    print(f"已绑定 Ctrl+Alt+W → {Path(__file__).resolve()}")
+
+
+@dataclass(frozen=True)
+class Window:
+    xid: int
+    pid: int
+    minimized: bool
+    active: bool
+
+
+def is_wechat_pid(pid):
+    try:
+        return WECHAT_EXE.samefile(f"/proc/{pid}/exe")
+    except OSError:
+        return False
+
+
+class Desktop:
+    def __init__(self, connection):
+        self.connection = connection
+        self.root = connection.screen().root
+        self.atom = connection.get_atom
+
+    def property32(self, window, name, kind):
+        prop = window.get_full_property(self.atom(name), kind)
+        return prop.value if prop is not None and prop.format == 32 else ()
+
+    def main_window(self):
+        active = self.property32(self.root, "_NET_ACTIVE_WINDOW", Xatom.WINDOW)
+        stacked = self.property32(self.root, "_NET_CLIENT_LIST_STACKING", Xatom.WINDOW)
+        for xid in reversed(stacked):
+            win = self.connection.create_resource_object("window", xid)
+            try:
+                wm_class = win.get_wm_class()
+                if not wm_class or wm_class[1].casefold() not in APP_NAMES:
+                    continue
+                pid = self.property32(win, "_NET_WM_PID", Xatom.CARDINAL)
+                if not pid or not is_wechat_pid(pid[0]):
+                    continue
+                title = win.get_full_text_property(self.atom("_NET_WM_NAME"), self.atom("UTF8_STRING"))
+                if (title or win.get_wm_name() or "").casefold() not in APP_NAMES:
+                    continue
+                types = self.property32(win, "_NET_WM_WINDOW_TYPE", Xatom.ATOM)
+                if not any(self.atom("_NET_WM_WINDOW_TYPE_" + kind) in types for kind in ("NORMAL", "DIALOG")):
+                    continue
+                states = self.property32(win, "_NET_WM_STATE", Xatom.ATOM)
+                return Window(xid, pid[0], self.atom("_NET_WM_STATE_HIDDEN") in states, xid in active)
+            except error.BadWindow:
+                continue  # 从托盘呼出或收起时，窗口可能在查询期间消失。
+        return None
+
+    def request(self, window, message, data):
+        event = ClientMessage(window=window.xid, client_type=self.atom(message), data=(32, data))
+        self.root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        self.connection.flush()
+
+    def server_time(self):
+        # 让 X 服务器在私有窗口上生成带时间戳的事件，窗口不会显示或获得焦点。
+        probe = self.root.create_window(0, 0, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent,
+                                        event_mask=X.PropertyChangeMask)
+        try:
+            probe.change_property(Xatom.WM_NAME, Xatom.STRING, 8, b"")
+            while True:
+                event = self.connection.next_event()
+                if event.type == X.PropertyNotify and event.window == probe and event.atom == Xatom.WM_NAME:
+                    return event.time
+        finally:
+            probe.destroy()
+
+    def activate(self, window):
+        self.request(window, "_NET_ACTIVE_WINDOW", [2, self.server_time(), 0, 0, 0])
+
+        def focused():
+            current = self.main_window()
+            return (current is not None and current.xid == window.xid
+                    and current.active and not current.minimized)
+
+        if not wait_for(focused, 1):
+            raise RuntimeError("微信主窗口未获得焦点。")
+
+
+def wait_for(probe, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = probe()
+        if value or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.05)
+
+
+def bus_call(service, path, interface, method, args=None):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    return bus.call_sync(service, path, interface, method, args, None,
+                         Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()
+
+
+@dataclass(frozen=True)
+class TrayItem:
+    owner: str  # D-Bus 唯一连接名，避免服务重启后操作到另一个进程。
+    path: str
+
+
+def service_gone(exc):
+    return Gio.DBusError.get_remote_error(exc) in {
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.UnknownObject",
+    }
+
+
+def wechat_tray():
+    watcher = "org.kde.StatusNotifierWatcher"
+    daemon = "org.freedesktop.DBus"
+    try:
+        items, = bus_call(watcher, "/StatusNotifierWatcher", daemon + ".Properties", "Get",
+                          GLib.Variant("(ss)", (watcher, "RegisteredStatusNotifierItems")))
+    except GLib.Error as exc:
+        if service_gone(exc):
+            return None
+        raise
+    for item in items:
+        # 常见形式为 service、service/path 或 service@/path。
+        name, slash, path = item.partition("/")
+        owner = name.removesuffix("@")
+        try:
+            if not owner.startswith(":"):
+                owner, = bus_call(daemon, "/org/freedesktop/DBus", daemon, "GetNameOwner",
+                                  GLib.Variant("(s)", (owner,)))
+            pid, = bus_call(daemon, "/org/freedesktop/DBus", daemon, "GetConnectionUnixProcessID",
+                            GLib.Variant("(s)", (owner,)))
+        except GLib.Error as exc:
+            if service_gone(exc):
+                continue
+            raise
+        if is_wechat_pid(pid):
+            return TrayItem(owner, slash + path if slash else "/StatusNotifierItem")
+    return None
+
+
+def show_from_tray(item, timestamp):
+    interface = "org.kde.StatusNotifierItem"
+    menu = "com.canonical.dbusmenu"
+    path, = bus_call(item.owner, item.path, "org.freedesktop.DBus.Properties", "Get",
+                     GLib.Variant("(ss)", (interface, "Menu")))
+    _, root = bus_call(item.owner, path, menu, "GetLayout",
+                       GLib.Variant("(iias)", (0, 1, ["label", "enabled", "visible"])))
+    for entry_id, props, _ in root[2]:
+        label = props.get("label", "").replace("&", "").strip().casefold()
+        if (label in {"show", "show wechat", "显示", "显示微信", "打开微信"}
+                and props.get("enabled", True) and props.get("visible", True)):
+            event = (entry_id, "clicked", GLib.Variant("i", 0), timestamp)
+            bus_call(item.owner, path, menu, "Event", GLib.Variant("(isvu)", event))
+            return
+    raise RuntimeError("微信托盘菜单中找不到可用的 Show。")
+
+
+def observe(window, tray):
+    if window is None:
+        return State.NO_WINDOW if tray else State.STOPPED
+    if window.minimized:
+        return State.MINIMIZED
+    return State.FOCUSED if window.active else State.BACKGROUND
+
+
+def handle(desktop, status=False):
+    window = desktop.main_window()
+    tray = wechat_tray() if window is None else None
+    state = observe(window, tray)
+    if status:
+        print(state.value)
+        return
+
+    match state:
+        case State.STOPPED:
+            return
+        case State.FOCUSED:
+            if desktop.main_window() != window:
+                return
+            desktop.request(window, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2, 0, 0, 0])
+            if not wait_for(lambda: desktop.main_window() is None, 2):
+                raise RuntimeError("微信主窗口仍在桌面上，请检查微信的关闭提示。")
+        case State.BACKGROUND | State.MINIMIZED:
+            desktop.activate(window)
+        case State.NO_WINDOW:
+            try:
+                show_from_tray(tray, desktop.server_time())
+            except GLib.Error as exc:
+                if service_gone(exc):
+                    return
+                raise
+
+            current = wait_for(desktop.main_window, 2)
+            if current is None:
+                raise RuntimeError("点击 Show 后未找到微信主窗口。")
+            if not current.active or current.minimized:
+                desktop.activate(current)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog="首次运行 --install，以后直接按 Ctrl+Alt+W。")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--install", action="store_true", help="绑定当前脚本到 GNOME 全局快捷键")
+    actions.add_argument("--status", action="store_true", help="显示当前状态")
+    args = parser.parse_args()
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
+        raise RuntimeError("请在 GNOME 的 X11 桌面会话中运行。")
+    if args.install:
+        install()
+        return
+    # Xlib 0.33 按下标读取 platform.uname()，会连带查询处理器并启动 uname -p。
+    # 提前用内核给出的架构填充这个惰性字段，连接 X11 就无需派生进程。
+    host = platform.uname()
+    host.processor = host.machine
+    with closing(display.Display()) as connection:
+        desktop = Desktop(connection)
+        if args.status:
+            handle(desktop, status=True)
+            return
+        lock = Path(GLib.get_user_runtime_dir()) / "wechat-toggle-codex.lock"
+        with lock.open("a") as lock_file:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # 上次按键的动作还在进行。
+            handle(desktop)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, GLib.Error, error.DisplayError, error.ConnectionClosedError) as exc:
+        sys.exit(f"wechat-toggle: {exc}")
