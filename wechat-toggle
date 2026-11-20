@@ -1,23 +1,21 @@
 #!/usr/bin/python3
 """Ctrl+Alt+W：微信在前台时点 ×，在后台时直接置前，收进托盘时点 Show，未运行时不做操作。"""
 
-# 每次按 Ctrl+Alt+W 都重新读取窗口和托盘状态。下图表示操作成功后的迁移。
+# 每次按 Ctrl+Alt+W 读取桌面状态，最多发送一次操作请求。下图表示可能的迁移。
 #
-# [BACKGROUND] -- activate ----------------------+
-# [MINIMIZED]  -- activate ----------------------+--> [FOCUSED]
-# [NO_WINDOW]  -- Show, activate if needed ------+
-#      ^                                                  | close
-#      +--------------------------------------------------+
+# [BACKGROUND] -- activate --+
+# [MINIMIZED]  -- activate --+--> [FOCUSED] -- close --> [NO_WINDOW]
+#                                 ^                        |
+#                                 +--------- Show ---------+
 #
+# [NO_WINDOW] -- Show (without focus) --> [BACKGROUND]
 # [STOPPED] -- no-op --> [STOPPED]
 # 关闭后若托盘仍在，下次识别为 NO_WINDOW。若托盘也退出，则识别为 STOPPED。
 
 import argparse
-import fcntl
 import os
 import platform
 import sys
-import time
 from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
@@ -154,23 +152,6 @@ class Desktop:
     def activate(self, window):
         self.request(window, "_NET_ACTIVE_WINDOW", [2, self.server_time(), 0, 0, 0])
 
-        def focused():
-            current = self.main_window()
-            return (current is not None and current.xid == window.xid
-                    and current.active and not current.minimized)
-
-        if not wait_for(focused, 1):
-            raise RuntimeError("微信主窗口未获得焦点。")
-
-
-def wait_for(probe, seconds):
-    deadline = time.monotonic() + seconds
-    while True:
-        value = probe()
-        if value or time.monotonic() >= deadline:
-            return value
-        time.sleep(0.05)
-
 
 def bus_call(service, path, interface, method, args=None):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
@@ -233,7 +214,12 @@ def show_from_tray(item, timestamp):
         if (label in {"show", "show wechat", "显示", "显示微信", "打开微信"}
                 and props.get("enabled", True) and props.get("visible", True)):
             event = (entry_id, "clicked", GLib.Variant("i", 0), timestamp)
-            bus_call(item.owner, path, menu, "Event", GLib.Variant("(isvu)", event))
+            message = Gio.DBusMessage.new_method_call(item.owner, path, menu, "Event")
+            message.set_body(GLib.Variant("(isvu)", event))
+            message.set_flags(Gio.DBusMessageFlags.NO_REPLY_EXPECTED | Gio.DBusMessageFlags.NO_AUTO_START)
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            bus.send_message(message, Gio.DBusSendMessageFlags.NONE)
+            bus.flush_sync()
             return
     raise RuntimeError("微信托盘菜单中找不到可用的 Show。")
 
@@ -261,8 +247,6 @@ def handle(desktop, status=False):
             if desktop.main_window() != window:
                 return
             desktop.request(window, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2, 0, 0, 0])
-            if not wait_for(lambda: desktop.main_window() is None, 2):
-                raise RuntimeError("微信主窗口仍在桌面上，请检查微信的关闭提示。")
         case State.BACKGROUND | State.MINIMIZED:
             desktop.activate(window)
         case State.NO_WINDOW:
@@ -272,12 +256,6 @@ def handle(desktop, status=False):
                 if service_gone(exc):
                     return
                 raise
-
-            current = wait_for(desktop.main_window, 2)
-            if current is None:
-                raise RuntimeError("点击 Show 后未找到微信主窗口。")
-            if not current.active or current.minimized:
-                desktop.activate(current)
 
 
 def main():
@@ -296,17 +274,7 @@ def main():
     host = platform.uname()
     host.processor = host.machine
     with closing(display.Display()) as connection:
-        desktop = Desktop(connection)
-        if args.status:
-            handle(desktop, status=True)
-            return
-        lock = Path(GLib.get_user_runtime_dir()) / "wechat-toggle-codex.lock"
-        with lock.open("a") as lock_file:
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return  # 上次按键的动作还在进行。
-            handle(desktop)
+        handle(Desktop(connection), status=args.status)
 
 
 if __name__ == "__main__":
