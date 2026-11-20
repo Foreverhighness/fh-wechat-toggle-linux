@@ -134,7 +134,8 @@ class Desktop:
     def request(self, window, message, data):
         event = ClientMessage(window=window.xid, client_type=self.atom(message), data=(32, data))
         self.root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
-        self.connection.flush()
+        # 退出前确认 X 服务器已处理 SendEvent。这里只做一次协议往返。
+        self.connection.sync()
 
     def server_time(self):
         # 让 X 服务器在私有窗口上生成带时间戳的事件，窗口不会显示或获得焦点。
