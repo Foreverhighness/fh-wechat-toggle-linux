@@ -1,0 +1,9 @@
+.jj/
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.ty_cache/
+.env
+.env.*
+.DS_Store
