@@ -6,11 +6,11 @@ bind_shortcut=true
 case "${1:-}" in
     -h|--help)
         cat <<'EOF'
-用法：./install.sh [--no-shortcut | --shortcut '<Control><Alt>w' --executable PATH]
+用法：./install.sh [--shortcut KEY] [--executable PATH]
+      ./install.sh --no-shortcut
 
-默认安装到 ~/.local/bin，并登记 GNOME 快捷键 Ctrl+Alt+W。
-PREFIX=/absolute/path 可修改安装前缀；--no-shortcut 仅复制脚本。
-请以桌面用户运行，不要使用 sudo。
+默认安装到 ~/.local/bin，绑定 Ctrl+Alt+W；--no-shortcut 仅复制脚本。
+PREFIX 可指定绝对安装前缀。请以桌面用户运行。
 EOF
         exit 0
         ;;

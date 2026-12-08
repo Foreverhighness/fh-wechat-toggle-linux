@@ -2,16 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """切换 Linux 微信主窗口：前台时关闭到托盘，后台时置前，未运行时不启动。"""
 
-# 每次按 Ctrl+Alt+W 读取桌面状态，最多发送一次操作请求。下图表示可能的迁移。
-#
-# [BACKGROUND] -- activate --+
-# [MINIMIZED]  -- activate --+--> [FOCUSED] -- close --> [NO_WINDOW]
-#                                 ^                        |
-#                                 +--------- Show ---------+
-#
-# [NO_WINDOW] -- Show (without focus) --> [BACKGROUND]
-# [STOPPED] -- no-op --> [STOPPED]
-# 关闭后若托盘仍在，下次识别为 NO_WINDOW。若托盘也退出，则识别为 STOPPED。
+# 每次调用读取当前状态，最多发送一次操作请求。
 
 import argparse
 import os
@@ -57,7 +48,6 @@ KEYBINDING_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindi
 
 
 def resolve_executable(value: str | None) -> Path:
-    """Resolve a command or path without launching WeChat."""
     names = [os.path.expanduser(value)] if value else ["wechat", "weixin"]
     for name in names:
         candidate = shutil.which(name)
@@ -208,7 +198,7 @@ class Desktop:
                     xid, pid[0], self.atom("_NET_WM_STATE_HIDDEN") in states, xid in active
                 )
             except error.BadWindow:
-                continue  # 从托盘呼出或收起时，窗口可能在查询期间消失。
+                continue  # 窗口可能在查询期间消失。
         return None
 
     def request(self, window: Window, message: str, data: list[int]) -> None:
@@ -216,11 +206,11 @@ class Desktop:
         self.root.send_event(
             event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask
         )
-        # 退出前确认 X 服务器已处理 SendEvent。这里只做一次协议往返。
+        # 退出前确认 X 服务器已处理请求。
         self.connection.sync()
 
     def server_time(self) -> int:
-        # 让 X 服务器在私有窗口上生成带时间戳的事件，窗口不会显示或获得焦点。
+        # 用不显示的窗口获取 X 服务器时间戳。
         probe = self.root.create_window(
             0, 0, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent, event_mask=X.PropertyChangeMask
         )
